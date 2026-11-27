@@ -1,0 +1,81 @@
+[package]
+name = "localsend-mcp-rust"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Model Context Protocol (MCP) server for LocalSend v2 P2P file and text transfer over LAN"
+license = "MIT"
+repository = "https://github.com/leovoon/localsend-mcp-rust"
+keywords = ["localsend", "mcp", "model-context-protocol", "file-transfer", "lan", "p2p", "rust"]
+categories = ["command-line-utilities", "network-programming"]
+authors = ["Leo Voon <voonlihhaur@gmail.com>"]
+
+[[bin]]
+name = "localsend-mcp"
+path = "src/main.rs"
+
+[dependencies]
+# Official Rust MCP SDK (3.x line; the 0.8 API in the original plan has been
+# superseded and `ServerInfo` is now `ServerConfig`).
+rmcp = { version = "=3.11.0", features = [
+    "server",
+    "macros",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+
+# Async runtime & HTTP
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["json", "query", "tokio", "http1"] }
+axum-server = { version = "0.7.2", default-features = false, features = [
+    "tls-rustls-no-provider",
+] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+socket2 = { version = "0.5", features = ["all"] }
+futures = "0.3"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+
+# Serialization & schema
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+
+# Crypto, hashing & IDs
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+# RSA-2048 identity keys: LocalSend 2.x peers on Android enforce mutual TLS and
+# reject non-RSA client certificates. rcgen+ring cannot generate RSA keys, but
+# it can import (`from_pkcs8_pem_and_sign_algo`) and sign with them.
+rsa = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+# Utilities & logging
+mime_guess = "2"
+dirs = "6"
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+if-addrs = "0.13"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
