@@ -22,8 +22,11 @@ use crate::state::{AppState, PeerView};
 const SCAN_CONCURRENCY: usize = 64;
 const MAX_SCAN_HOSTS: usize = 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LocalIface {
+    /// Interface name (`en1`, `utun1`, ...), surfaced in warnings so a failing
+    /// interface can be identified without re-running `ifconfig`.
+    pub name: String,
     pub ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
 }
@@ -36,6 +39,7 @@ pub fn local_interfaces() -> Vec<LocalIface> {
         .filter(|iface| !iface.is_loopback())
         .filter_map(|iface| match iface.addr {
             IfAddr::V4(v4) => Some(LocalIface {
+                name: iface.name.clone(),
                 ip: v4.ip,
                 netmask: v4.netmask,
             }),
@@ -74,13 +78,21 @@ fn multicast_socket(port: u16, join: bool) -> Result<StdUdpSocket> {
         let group = Ipv4Addr::from(MULTICAST_GROUP);
         let mut joined = false;
         for iface in local_interfaces() {
-            if socket.join_multicast_v4(&group, &iface.ip).is_ok() {
-                joined = true;
+            match socket.join_multicast_v4(&group, &iface.ip) {
+                Ok(()) => joined = true,
+                Err(error) => tracing::debug!(
+                    iface = %iface.name,
+                    ip = %iface.ip,
+                    %error,
+                    "interface skipped for multicast join"
+                ),
             }
         }
         if !joined {
             // Fall back to the default interface.
-            let _ = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
+            if let Err(error) = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED) {
+                tracing::warn!(%error, "no interface accepted the multicast join");
+            }
         }
     }
     Ok(socket.into())
@@ -93,13 +105,13 @@ pub fn announcement_bytes(info: &DeviceInfo, announce: bool) -> Result<Vec<u8>> 
     Ok(serde_json::to_vec(&payload)?)
 }
 
-/// Send one multicast announcement on every active IPv4 interface.
-pub async fn announce_once(state: &Arc<AppState>) -> Result<()> {
-    let info = state.self_info().await;
-    let payload = announcement_bytes(&info, true)?;
-
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SocketProtocol::UDP))
-        .context("failed to create announce socket")?;
+/// Build a throwaway UDP socket for one announcement attempt.
+///
+/// Returns `std::io::Error` (not `anyhow::Error`) so `raw_os_error()` survives
+/// into the logs: `EHOSTUNREACH` and `EPERM` there are the signature of macOS
+/// Local Network Privacy blocking an unbundled binary.
+fn create_announce_socket() -> std::io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SocketProtocol::UDP))?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     {
@@ -108,31 +120,120 @@ pub async fn announce_once(state: &Arc<AppState>) -> Result<()> {
     socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
     socket.set_multicast_ttl_v4(1)?;
     socket.set_multicast_loop_v4(true)?;
+    Ok(socket)
+}
+
+/// Send one datagram on a fresh socket, optionally pinned to one interface.
+///
+/// A fresh socket per attempt is deliberate: a failed `set_multicast_if_v4` or
+/// an interface choice from a previous attempt must never leak into the next
+/// one or into the default-route fallback.
+fn send_multicast_datagram(
+    payload: &[u8],
+    destination: SocketAddr,
+    iface_ip: Option<Ipv4Addr>,
+) -> std::io::Result<usize> {
+    let socket = create_announce_socket()?;
+    if let Some(ip) = iface_ip {
+        socket.set_multicast_if_v4(&ip)?;
+    }
+    socket.send_to(payload, &destination.into())
+}
+
+/// Try every interface, then fall back to the kernel's default multicast route.
+///
+/// Interfaces without a multicast route (VPNs, point-to-point links) must not
+/// stop the announcement from reaching the others; if none of them work, the
+/// default route is the last resort.
+fn dispatch_multicast<F, G>(
+    interfaces: &[LocalIface],
+    mut send_on_iface: F,
+    mut send_default: G,
+) -> Result<usize>
+where
+    F: FnMut(&LocalIface) -> std::io::Result<usize>,
+    G: FnMut() -> std::io::Result<usize>,
+{
+    if interfaces.is_empty() {
+        send_default().map_err(|error| {
+            tracing::warn!(
+                os_error = ?error.raw_os_error(),
+                %error,
+                "multicast announcement failed on default route (no active interfaces)"
+            );
+            anyhow::anyhow!("default-route multicast announcement failed: {error}")
+        })?;
+        return Ok(1);
+    }
+
+    let mut sent = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for iface in interfaces {
+        match send_on_iface(iface) {
+            Ok(_) => sent += 1,
+            Err(error) => {
+                let raw = error.raw_os_error();
+                tracing::warn!(
+                    iface = %iface.name,
+                    ip = %iface.ip,
+                    os_error = ?raw,
+                    %error,
+                    "multicast announcement failed on interface"
+                );
+                errors.push(format!("{} ({}): {error}", iface.name, iface.ip));
+            }
+        }
+    }
+
+    if sent > 0 {
+        return Ok(sent);
+    }
+
+    // Fallback: retry once without forcing IP_MULTICAST_IF so the kernel
+    // selects the default multicast route (helps on VPN-only or multi-homed hosts).
+    match send_default() {
+        Ok(_) => {
+            tracing::warn!(
+                errors = %errors.join("; "),
+                "all per-interface multicast sends failed; default-route fallback succeeded"
+            );
+            Ok(1)
+        }
+        Err(fallback_error) => {
+            tracing::warn!(
+                os_error = ?fallback_error.raw_os_error(),
+                error = %fallback_error,
+                "default-route multicast fallback failed"
+            );
+            anyhow::bail!(
+                "no interface accepted the multicast announcement (per-interface: {}; default-route fallback: {fallback_error})",
+                errors.join("; ")
+            );
+        }
+    }
+}
+
+/// Send one multicast announcement on every active IPv4 interface.
+pub async fn announce_once(state: &Arc<AppState>) -> Result<()> {
+    let info = state.self_info().await;
+    let payload = announcement_bytes(&info, true)?;
     // The multicast port is fixed by the LocalSend spec; the advertised
     // receiver port lives inside the packet (`info.port`).
     let destination: SocketAddr = SocketAddr::from((Ipv4Addr::from(MULTICAST_GROUP), DEFAULT_PORT));
-
     let interfaces = local_interfaces();
-    if interfaces.is_empty() {
-        socket.send_to(&payload, &destination.into())?;
-    } else {
-        // Interfaces without a multicast route (VPNs, point-to-point links)
-        // must not stop the announcement from reaching the others.
-        let mut sent = 0usize;
-        for iface in interfaces {
-            let _ = socket.set_multicast_if_v4(&iface.ip);
-            match socket.send_to(&payload, &destination.into()) {
-                Ok(_) => sent += 1,
-                Err(error) => {
-                    tracing::debug!(%error, ip = %iface.ip, "interface skipped for multicast announcement");
-                }
-            }
-        }
-        if sent == 0 {
-            anyhow::bail!("no interface accepted the multicast announcement");
-        }
-    }
-    tracing::debug!(port = DEFAULT_PORT, "sent multicast announcement");
+
+    let sent = dispatch_multicast(
+        &interfaces,
+        |iface| send_multicast_datagram(&payload, destination, Some(iface.ip)),
+        || send_multicast_datagram(&payload, destination, None),
+    )?;
+
+    tracing::debug!(
+        port = DEFAULT_PORT,
+        sent,
+        interfaces = interfaces.len(),
+        "sent multicast announcement"
+    );
     Ok(())
 }
 
@@ -370,5 +471,123 @@ mod tests {
         let parsed: DeviceInfo = serde_json::from_slice(&bytes).unwrap();
         assert!(!parsed.announce);
         assert_eq!(parsed.alias, "Test");
+    }
+
+    fn iface(name: &str, ip: [u8; 4]) -> LocalIface {
+        LocalIface {
+            name: name.to_string(),
+            ip: Ipv4Addr::from(ip),
+            netmask: Ipv4Addr::from([255, 255, 255, 0]),
+        }
+    }
+
+    fn fixtures() -> Vec<LocalIface> {
+        vec![
+            iface("en1", [192, 168, 7, 20]),
+            iface("utun1", [100, 96, 42, 11]),
+        ]
+    }
+
+    /// `code` keeps `raw_os_error()` realistic; `message` gives assertions a
+    /// distinct string per error site.
+    fn io_error(code: i32, message: &str) -> std::io::Error {
+        std::io::Error::other(format!("[{code}] {message}"))
+    }
+
+    #[test]
+    fn dispatch_multicast_succeeds_when_at_least_one_interface_accepts() {
+        let interfaces = fixtures();
+        let mut default_calls = 0;
+        let sent = dispatch_multicast(
+            &interfaces,
+            |iface| {
+                if iface.name == "utun1" {
+                    Err(io_error(51, "Network is unreachable"))
+                } else {
+                    Ok(100)
+                }
+            },
+            || {
+                default_calls += 1;
+                Ok(100)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sent, 1);
+        assert_eq!(
+            default_calls, 0,
+            "default route must not be tried on partial success"
+        );
+    }
+
+    #[test]
+    fn dispatch_multicast_falls_back_to_default_route_when_all_interfaces_fail() {
+        let interfaces = fixtures();
+        let mut default_calls = 0;
+        let sent = dispatch_multicast(
+            &interfaces,
+            |_| Err(io_error(65, "No route to host")),
+            || {
+                default_calls += 1;
+                Ok(100)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sent, 1);
+        assert_eq!(default_calls, 1);
+    }
+
+    #[test]
+    fn dispatch_multicast_reports_all_errors_when_fallback_also_fails() {
+        let interfaces = fixtures();
+        let result = dispatch_multicast(
+            &interfaces,
+            |_| Err(io_error(65, "No route to host")),
+            || Err(io_error(1, "Operation not permitted")),
+        );
+
+        let message = format!("{}", result.unwrap_err());
+        assert!(message.contains("en1"), "missing en1 in {message}");
+        assert!(message.contains("utun1"), "missing utun1 in {message}");
+        assert!(
+            message.contains("Operation not permitted"),
+            "missing fallback error in {message}"
+        );
+    }
+
+    #[test]
+    fn dispatch_multicast_empty_interfaces_uses_default_route() {
+        let no_interfaces: Vec<LocalIface> = Vec::new();
+
+        let mut calls = 0;
+        let sent = dispatch_multicast(
+            &no_interfaces,
+            |_| unreachable!("no interface exists"),
+            || {
+                calls += 1;
+                Ok(100)
+            },
+        )
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let error = dispatch_multicast(
+            &no_interfaces,
+            |_| unreachable!("no interface exists"),
+            || {
+                calls += 1;
+                Err(io_error(51, "Network is unreachable"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(
+            format!("{error:#}").contains("default-route multicast announcement failed"),
+            "unexpected error: {error:#}"
+        );
     }
 }

@@ -17,3 +17,7 @@ yarn-error.log*
 .idea/
 .vscode/
 *.swp
+
+# Working / review scratch files
+localsend-mcp.repomix.txt
+localsend-mcp-advisor-prompt.md
